@@ -1,0 +1,15 @@
+{
+  "name": "Freddy's Seafood Grill & Restaurant",
+  "short_name": "Freddy's",
+  "description": "Counter terminal for Freddy's Seafood Grill & Restaurant, Pagsanjan, Laguna.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#F3E9E1",
+  "theme_color": "#2E3D33",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
