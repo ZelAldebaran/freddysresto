@@ -2,12 +2,19 @@
 # vercel.json. Kept identical to it by hand — same CSP, same Permissions-Policy,
 # same HSTS — so the browser sees the same thing whichever host is live.
 /*
-  Content-Security-Policy: default-src 'self'; script-src 'self' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://uyhbtubxmycofdyuajkn.supabase.co wss://uyhbtubxmycofdyuajkn.supabase.co; manifest-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://uyhbtubxmycofdyuajkn.supabase.co wss://uyhbtubxmycofdyuajkn.supabase.co; manifest-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'
   X-Frame-Options: DENY
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: geolocation=(), microphone=(), camera=(), interest-cohort=()
   Strict-Transport-Security: max-age=31536000; includeSubDomains
+
+# The version is in the filename, so these never change under a given name.
+# Must come before /*.js below — first match wins — or the 1.1 MB of library
+# would be revalidated on every page load, which on restaurant wifi is a round
+# trip standing between the cashier and a working till.
+/vendor/*
+  Cache-Control: public, max-age=31536000, immutable
 
 /*.html
   Cache-Control: public, max-age=0, must-revalidate
@@ -18,5 +25,11 @@
 /*.css
   Cache-Control: public, max-age=0, must-revalidate
 
-/supabase/*
-  X-Robots-Tag: noindex
+/site.webmanifest
+  Content-Type: application/manifest+json
+  Cache-Control: public, max-age=0, must-revalidate
+
+# There used to be an X-Robots-Tag: noindex rule for /supabase/* here. The
+# deploy tree has no supabase/ directory — the migrations live in the full
+# project zip, never on the host — so the rule matched nothing. Removed rather
+# than left to imply a path that is not served.

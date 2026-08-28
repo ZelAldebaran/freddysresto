@@ -13,7 +13,7 @@
    <script> tag. If the console does not print this number after a reload,
    the browser or the host is handing back an older file — check WHERE the
    file landed before you debug anything else. */
-const BUILD = 33;
+const BUILD = 45;
 
 /* 'futuristic' — drawn stroke icons, console chrome, motion.
    'classic'    — the original emoji icons and flat plum/rose styling.
@@ -82,17 +82,45 @@ const $$ = s => Array.from(document.querySelectorAll(s));
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const peso = n => '₱' + Number(n || 0).toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+/* Pesos to centavos. Every figure the cashier reads aloud is computed in
+   integers from here, because Postgres works in exact numeric and JavaScript
+   does not — 0.35 * 0.1 is 0.034999999999999996 in a double. Non-finite input
+   becomes 0 rather than NaN, which would otherwise propagate silently through
+   an entire ticket. */
+const c = n => { const v = Number(n); return Number.isFinite(v) ? Math.round(v * 100) : 0; };
 const isAdmin = () => !!session && (session.role === 'admin' || session.role === 'super_admin');
 const isSuperAdmin = () => !!session && session.role === 'super_admin';
 const isApproved = () => !!session && session.approved === true;
 const catName = id => (db.categories.find(c => c.id === id) || {}).name || id;
 const itemLabel = i => i.name + (i.size ? ' — ' + i.size : '');
 const num = v => Number(v || 0);
-const todayISO = () => {
-  const d = new Date(), p = n => String(n).padStart(2, '0');
-  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+/* The restaurant is in Laguna and the books are kept in Manila time. Postgres
+   stores ts as timestamptz and hands it back in UTC, and create_order() stamps
+   the bill number with to_char(timezone('Asia/Manila', now()), 'YYMMDD').
+   Anything here that slices a UTC string or trusts the browser clock will
+   disagree with the number printed on the bill for every sale rung between
+   midnight and eight in the morning — the bill says today, the sales filter
+   files it under yesterday.
+
+   So: one timezone, named once, used for every boundary and every display. */
+const MANILA = 'Asia/Manila';
+const MANILA_OFFSET = '+08:00';   // the Philippines has no DST and never has
+
+/* 'YYYY-MM-DD' for the Manila day a moment falls in. formatToParts rather
+   than toLocaleDateString because locale date order is not something to bet
+   a date comparison on. */
+const manilaDay = when => {
+  const p = new Intl.DateTimeFormat('en-GB', {
+    timeZone: MANILA, year: 'numeric', month: '2-digit', day: '2-digit'
+  }).formatToParts(new Date(when))
+    .reduce((o, x) => (o[x.type] = x.value, o), {});
+  return p.year + '-' + p.month + '-' + p.day;
 };
+
+const todayISO = () => manilaDay(new Date());
+
 const fmtDT = iso => new Date(iso).toLocaleString('en-PH', {
+  timeZone: MANILA,
   year: 'numeric', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit'
 });
 
@@ -153,6 +181,7 @@ function fail(error, fallback) {
   // own limits. Postgres names the constraint, which tells the person at the
   // counter nothing, so translate the ones a client can actually trip.
   if (code === '23514') {
+    if (/staff_name_len/.test(raw))                     return toast('A display name is 1 to 80 characters.', 'err');
     if (/settings_vat_check/.test(raw))                 return toast('VAT has to be between 0 and 30 percent.', 'err');
     if (/confirm_charge_over_check/.test(raw))          return toast("The read-back amount can't be negative.", 'err');
     if (/confirm_charge_check/.test(raw))               return toast('Pick one of the three read-back options.', 'err');
@@ -207,14 +236,19 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal()
 /* SheetJS is 880 KB and only ever runs when somebody presses Export. It used
    to load on every page, on every navigation, ahead of the till being usable.
    Now it is fetched the first time it is actually needed and reused after
-   that; exportExcel() already falls back to CSV if it cannot be had. */
+   that; exportExcel() already falls back to CSV if it cannot be had.
+
+   Served from vendor/ rather than a CDN. A till on restaurant wifi should not
+   need cdnjs to be reachable to write a backup, and a third party should not
+   be able to change what runs on the page that handles the takings. The
+   fallback still matters — the file can fail to load for local reasons. */
 let xlsxLoad = null;
 function loadXLSX() {
   if (typeof XLSX !== 'undefined') return Promise.resolve(true);
   if (!xlsxLoad) {
     xlsxLoad = new Promise(resolve => {
       const el = document.createElement('script');
-      el.src = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
+      el.src = 'vendor/xlsx-0.18.5.min.js';
       el.onload = () => resolve(true);
       el.onerror = () => { xlsxLoad = null; resolve(false); };
       document.head.appendChild(el);
@@ -317,8 +351,11 @@ async function resolveRole(user) {
     email: user.email,
     name: name || (user.email || '').split('@')[0],
     role: adminRow ? adminRow.role : 'user',
-    // An admin is approved by definition; is_approved() in Postgres agrees.
-    approved: !!adminRow || !!(staffRow && staffRow.approved)
+    // An admin row is NOT approval. It used to be, and is_approved() in
+    // Postgres used to agree — it no longer does, so a suspended admin would
+    // otherwise sail past the pending screen into a UI where every single
+    // action comes back refused by the server.
+    approved: !!(staffRow && staffRow.approved)
   };
   warm.set('role:' + user.id, resolved);
   return resolved;
@@ -428,6 +465,29 @@ async function loadCore() {
 
 const normItem = i => ({ ...i, price: num(i.price) });
 
+/* settings is deliberately NOT in the realtime publication, and cannot safely
+   be added. settings_public_read grants anon SELECT with USING true, realtime
+   filters rows by RLS but not by column grants, and a publication's column
+   list is shared across every subscribing role — so publishing
+   discount_max_pct so the till can see it would hand it, the VAT rate and the
+   read-back thresholds to anyone holding the anon key, which is public in
+   supabase-config.js. The column lockdown that keeps anon to name and address
+   would not apply. Same mechanism as the items column list in 20260828012940,
+   the other way round.
+
+   So the till asks instead, when it comes back to the foreground. A terminal
+   is backgrounded and woken all day; a ceiling the owner sets on their phone
+   should not wait for somebody to reload the page. One small query, and it is
+   the only figure on this page the server can refuse a charge over. */
+async function refreshSettings() {
+  const { data, error } = await sb.from('settings').select('*').eq('id', 1).maybeSingle();
+  if (error || !data) return;                    // offline is not worth a toast here
+  db.settings = data;
+  const core = warm.get('core');
+  if (core) warm.set('core', { ...core, settings: data });
+  renderTicket();                                // the ceiling note may have changed
+}
+
 /* Inventory used to read items.stock. That column is gone: a kitchen
    cooking to order cannot keep the count honest, and a stale count refused
    real sales. item_order_totals rebuilds the same page from sale_lines —
@@ -470,9 +530,12 @@ async function loadSales(from, to) {
   }
 
   let q = sb.from('sales').select('*, sale_lines(*)').order('ts', { ascending: false });
-  // The inputs are dates; a bill at 19:40 must fall inside its own day.
-  if (from) q = q.gte('ts', from + 'T00:00:00');
-  if (to)   q = q.lte('ts', to + 'T23:59:59.999');
+  // The inputs are dates; a bill at 19:40 must fall inside its own day. The
+  // offset is not decoration: without it Postgres reads a bare timestamp in
+  // the server's timezone, which is UTC, so "today" would start at eight in
+  // the morning Manila time and swallow the first eight hours of tomorrow.
+  if (from) q = q.gte('ts', from + 'T00:00:00' + MANILA_OFFSET);
+  if (to)   q = q.lte('ts', to + 'T23:59:59.999' + MANILA_OFFSET);
 
   if (!ranged) {
     const { data, error } = await q.limit(SALES_PAGE);
@@ -552,10 +615,12 @@ function subscribeRealtime() {
     .on('postgres_changes', { event: '*', schema: 'public', table: 'items' }, payload => {
       if (payload.eventType === 'DELETE') {
         db.items = db.items.filter(i => i.id !== payload.old.id);
+        reconcileCart({ id: payload.old.id, gone: true });
       } else {
         const row = normItem(payload.new);
         const ix = db.items.findIndex(i => i.id === row.id);
         if (ix >= 0) db.items[ix] = row; else db.items.push(row);
+        reconcileCart(row);
       }
       renderMenuGrid();
       if (PAGE === 'inv') renderInventory();
@@ -788,15 +853,50 @@ function changeQty(id, delta) {
   renderTicket();
 }
 
-/* Shown to the cashier only. Postgres recomputes all of this at checkout. */
+/* Shown to the cashier only. Postgres recomputes all of this at checkout.
+   That makes agreement between the two a correctness question, not a cosmetic
+   one: the confirmation modal reads back these numbers and the receipt prints
+   the server's.
+
+   Which is why this counts in centavos. Postgres works in exact numeric and
+   rounds half away from zero; JavaScript works in binary floating point, where
+   0.35 * 0.1 is 0.034999999999999996 and rounds to 0.03 while Postgres gives
+   0.04. Across every subtotal from ₱0.01 to ₱5,000.00 at both named discount
+   rates, the old float version disagreed with the server on 818 of a million
+   combinations — always by one centavo, always reading back more than it
+   charged. None are reachable while every item is priced in whole pesos, as
+   all 80 currently are. Pricing one dish at ₱32.15 would arm it. Integer
+   arithmetic removes the question rather than relying on the menu. */
 function billPreview() {
-  const sub = cart.reduce((s, l) => s + l.price * l.qty, 0);
+  const subC = cart.reduce((s, l) => s + c(l.price) * l.qty, 0);
   const type = $('#discType').value;
-  let disc = type === 'custom'
-    ? Math.min(sub, Number($('#discCustom').value) || 0)
-    : sub * (Number(type) / 100);
-  disc = Math.round(disc * 100) / 100;
-  return { sub, disc, total: Math.max(0, Math.round((sub - disc) * 100) / 100) };
+
+  /* Math.max(0, ...) mirrors create_order()'s greatest(coalesce(x,0),0), and
+     it is not cosmetic. The input says min="0", but a number input only
+     enforces that through form validation and there is no form here — the
+     same trap the VAT field is clamped against further down. Typing -50 used
+     to give a preview of ₱250.00 on a ₱200.00 bill and read that back in the
+     confirmation, while the server clamped to zero and charged ₱200.00. The
+     cashier collects what the screen said; the books record what the server
+     did, and the drawer is over by fifty pesos with nothing to explain it. */
+  let discC = type === 'custom'
+    ? Math.min(subC, Math.max(0, c($('#discCustom').value)))
+    : Math.round(subC * Number(type) / 100);
+
+  /* The ceiling is enforced in create_order() and that is what counts. This
+     is only so the cashier finds out while the customer is still deciding,
+     rather than at the moment they press Charge. Named discounts are exempt,
+     the same as on the server. */
+  let over = null;
+  if (type === 'custom') {
+    const cap = db.settings && db.settings.discount_max_pct != null
+      ? num(db.settings.discount_max_pct) : 100;
+    if (cap < 100 && subC > 0) {
+      const maxC = Math.round(subC * cap / 100);
+      if (discC > maxC) over = { cap, max: maxC / 100 };
+    }
+  }
+  return { sub: subC / 100, disc: discC / 100, total: Math.max(0, subC - discC) / 100, over };
 }
 
 /* Editing the cart makes the in-flight reference meaningless: whatever the
@@ -804,6 +904,51 @@ function billPreview() {
    dedupes an unchanged charge. */
 function cartChanged() {
   chargeRef = null;
+}
+
+/* The menu can change while a bill is open — an admin edits a price on the
+   Menu page, or another terminal takes a dish off. The cart holds a snapshot
+   taken when the dish was tapped, so without this it keeps the old price
+   while create_order() recomputes from items.price. The cashier reads back
+   ₱320, the customer pays ₱320, the books record ₱350, and the drawer is
+   short with nothing on the receipt to explain it. A dish deactivated or
+   deleted is worse: the bill looks fine and the whole charge is refused.
+
+   So the ticket follows the menu, and says so. Silently repricing a bill
+   somebody is reading aloud would be its own kind of wrong. */
+function reconcileCart(row) {
+  const line = cart.find(l => l.id === row.id);
+  if (!line) return;
+
+  if (row.gone || row.active === false) {
+    cart = cart.filter(l => l.id !== row.id);
+    cartChanged(); renderTicket();
+    toast(line.name + ' came off the menu and has been removed from this bill.', 'err');
+    return;
+  }
+
+  const newPrice = num(row.price);
+  const renamed = row.name !== line.name || (row.size || '') !== (line.size || '');
+  if (newPrice === line.price && !renamed) return;
+
+  const was = line.price;
+  line.price = newPrice; line.name = row.name; line.size = row.size;
+  cartChanged(); renderTicket();
+  if (newPrice !== was) {
+    toast(row.name + ' is now ' + peso(newPrice) + ' (was ' + peso(was) + '). The bill has been updated.', 'err');
+  }
+}
+
+/* Cash received only means anything on a cash sale — create_order() ignores
+   p_cash for GCash and Card. Clearing rather than only hiding, so a value
+   left in the box cannot come back into view a click later. */
+function syncPayMode() {
+  const field = $('#payCash');
+  if (!field) return;
+  const isCash = $('#payMode').value === 'Cash';
+  field.classList.toggle('hidden', !isCash);
+  if (!isCash) field.value = '';
+  renderTicket();
 }
 
 function renderTicket() {
@@ -844,13 +989,36 @@ function renderTicket() {
   totalEl.textContent = next;
   $('#ticketMeta').textContent = session ? session.name : '—';
 
-  const cash = Number($('#payCash').value) || 0;
-  const note = $('#changeNote');
-  if (!cart.length || !cash) { note.textContent = ''; note.className = 'change-note'; }
-  else if (cash >= t.total) { note.textContent = 'Change ' + peso(cash - t.total); note.className = 'change-note ok'; }
-  else { note.textContent = 'Short by ' + peso(t.total - cash); note.className = 'change-note short'; }
+  /* Change is a cash idea. create_order() only honours p_cash when the mode
+     is Cash — for GCash and Card it stores cash = total and change_due = 0
+     regardless of what was typed. This used to read the field whatever the
+     mode was, so switching a ₱450 bill to GCash with ₱500 still in the box
+     left "Change ₱50.00" on screen while the receipt showed none and the
+     books recorded none. That is change handed over that nobody owed.
 
-  $('#chargeBtn').disabled = !cart.length;
+     Negative is clamped for the same reason as the discount: min="0" on a
+     number input is not enforced without a form, and the server reads a
+     negative p_cash as "not provided", meaning exact payment. */
+  const isCash = $('#payMode').value === 'Cash';
+  const cashC = isCash ? Math.max(0, c($('#payCash').value)) : 0;
+  const totalC = Math.round(t.total * 100);
+  const note = $('#changeNote');
+  if (!cart.length || !isCash || !cashC) { note.textContent = ''; note.className = 'change-note'; }
+  else if (cashC >= totalC) { note.textContent = 'Change ' + peso((cashC - totalC) / 100); note.className = 'change-note ok'; }
+  else { note.textContent = 'Short by ' + peso((totalC - cashC) / 100); note.className = 'change-note short'; }
+
+  // Over the ceiling: say so here and hold the button, rather than letting the
+  // cashier press Charge and take a refusal from the server in front of the
+  // customer. The server check is still the one that decides.
+  const dn = $('#discNote');
+  if (dn) {
+    dn.textContent = t.over
+      ? 'Over the ' + t.over.cap + '% limit — the most you can take off is ' + peso(t.over.max) + '.'
+      : '';
+    dn.className = t.over ? 'change-note short' : 'change-note';
+  }
+
+  $('#chargeBtn').disabled = !cart.length || !!t.over;
 }
 
 const DISC_LABEL = { '20': 'Senior / PWD 20%', '10': 'Staff 10%', 'custom': 'Custom' };
@@ -1032,9 +1200,18 @@ function billHTML(s) {
     '<tr><td>' + esc(l.qty + '× ' + l.name + (l.size ? ' (' + l.size + ')' : '')) + '</td>' +
     '<td class="r">' + peso(l.line_total) + '</td></tr>').join('');
   const rate = num(s.vat_rate);
+  /* The business name comes from Settings. It used to be two hardcoded lines
+     here, which meant the Shop name field on the Settings page saved happily
+     and changed nothing — and the document it failed to change is the one
+     whose own footer calls it the official bill. They happen to agree today,
+     so the mismatch would only have surfaced the day somebody edited it.
+     Falls back to the original wording if the setting is ever emptied. */
+  const shopName = (st.name || '').trim();
   return '<div class="bill">' +
-    '<div class="ctr"><div class="bname">FREDDY\'S</div>' +
-    '<div>SEAFOOD GRILL &amp; RESTAURANT</div>' +
+    '<div class="ctr">' +
+    (shopName
+      ? '<div class="bname">' + esc(shopName) + '</div>'
+      : '<div class="bname">FREDDY\'S</div><div>SEAFOOD GRILL &amp; RESTAURANT</div>') +
     '<div>' + esc(st.addr || '') + '</div>' +
     '<div>Tel ' + esc(st.phone || '') + '</div></div>' +
     '<div class="sep"></div>' +
@@ -1090,8 +1267,14 @@ function previewBill(sale) {
    8. INVENTORY
    ------------------------------------------------------------------ */
 function fillCatSelects() {
+  // c.id is escaped for the same reason c.name is. It is a text primary key
+  // the client slugifies to [a-z0-9-] on the way in, but the client is not
+  // the gate: categories_write only checks is_admin(), there is no format
+  // constraint on the column, and authenticated holds INSERT. A category id
+  // written straight through PostgREST can carry a quote, and this string
+  // lands inside an attribute.
   const opts = '<option value="all">All categories</option>' +
-    db.categories.map(c => '<option value="' + c.id + '">' + esc(c.name) + '</option>').join('');
+    db.categories.map(c => '<option value="' + esc(c.id) + '">' + esc(c.name) + '</option>').join('');
   const el = $('#invCat');
   if (!el) return;
   const keep = el.value;
@@ -1178,7 +1361,10 @@ function renderSales() {
 
   const from = $('#salesFrom').value, to = $('#salesTo').value, who = cSel.value;
   const rows = db.sales.filter(s => {
-    const d = String(s.ts).slice(0, 10);
+    // manilaDay, not a slice of the UTC string: the two disagree for every
+    // bill rung before eight in the morning, and the bill number follows
+    // Manila.
+    const d = manilaDay(s.ts);
     if (from && d < from) return false;
     if (to && d > to) return false;
     if (who && who !== 'all' && s.cashier_name !== who) return false;
@@ -1360,7 +1546,7 @@ function renderMenuManager() {
 function itemForm(id) {
   const i = id ? db.items.find(x => x.id === id) : null;
   const catOpts = db.categories.map(c =>
-    '<option value="' + c.id + '"' + (i && i.cat === c.id ? ' selected' : '') + '>' + esc(c.name) + '</option>').join('');
+    '<option value="' + esc(c.id) + '"' + (i && i.cat === c.id ? ' selected' : '') + '>' + esc(c.name) + '</option>').join('');
   const w = openModal(
     '<div class="modal-head"><h3>' + (i ? 'Edit item' : 'Add item') + '</h3>' +
     '<p>' + (i
@@ -1553,9 +1739,24 @@ function renderStaff() {
     const adminRow = db.admins.find(a => a.id === u.id);
     const role = adminRow ? adminRow.role : 'user';
     const me = u.id === session.id;
-    const approved = !!u.approved || !!adminRow;
+    // Holding an admin row is no longer a stand-in for being approved. It used
+    // to be, which is how a suspended admin could show as approved on this
+    // page while is_approved() waved them through underneath.
+    const approved = !!u.approved;
     const label = role === 'super_admin' ? 'Main admin' : role === 'admin' ? 'Admin' : 'Cashier';
-    const canChangeRole = isSuperAdmin() && !me && role !== 'super_admin' && approved;
+    // A main admin can now be stepped down by another main admin. The database
+    // refuses the one that would leave none, so the last one keeps no button
+    // rather than being told no after the fact.
+    //
+    // `approved` gates promotion only. Taking admin away from somebody you
+    // have just suspended is the obvious next move, and requiring approval for
+    // that meant re-approving them first — handing back the access you were
+    // trying to remove in order to remove it.
+    const otherSupers = db.admins.filter(a => a.role === 'super_admin' && a.id !== u.id).length;
+    const canChangeRole = isSuperAdmin() && !me &&
+      (role === 'user'        ? approved
+       : role === 'super_admin' ? otherSupers > 0
+       : true);
     // Approving is any admin's job; the server refuses your own row and the
     // main admin's, so those two never get a button.
     const canApprove = isAdmin() && !me && role !== 'super_admin';
@@ -1569,7 +1770,7 @@ function renderStaff() {
       '<td data-label="Username"><span class="mono">' + esc(u.id).slice(0, 8) + '\u2026</span></td>' +
       '<td data-label="Role"><span class="role-chip ' + (role !== 'user' ? 'role-admin' : '') + '"' +
       (role === 'user' ? ' style="background:var(--cream);color:var(--plum)"' : '') + '>' + label + '</span></td>' +
-      '<td data-label="Added">' + new Date(u.created_at).toLocaleDateString('en-PH', { year: 'numeric', month: 'short', day: '2-digit' }) + '</td>' +
+      '<td data-label="Added">' + new Date(u.created_at).toLocaleDateString('en-PH', { timeZone: MANILA, year: 'numeric', month: 'short', day: '2-digit' }) + '</td>' +
       '<td class="num" data-label="Actions"><div class="row-actions">' +
       (canApprove
         ? '<button class="btn ' + (approved ? 'btn-ghost' : 'btn-primary') + ' btn-sm"' +
@@ -1578,14 +1779,18 @@ function renderStaff() {
           (approved ? 'Suspend' : 'Approve') + '</button>'
         : '') +
       (canChangeRole
-        ? '<button class="btn btn-ghost btn-sm" data-role="' + u.id + '" data-to="' + (role === 'admin' ? 'user' : 'admin') + '">' +
-          (role === 'admin' ? 'Remove admin' : 'Make admin') + '</button>'
+        ? '<button class="btn btn-ghost btn-sm" data-role="' + u.id + '" data-to="' +
+          (role === 'super_admin' ? 'admin' : role === 'admin' ? 'user' : 'admin') + '">' +
+          (role === 'super_admin' ? 'Step down to admin'
+            : role === 'admin' ? 'Remove admin' : 'Make admin') + '</button>'
         : '') +
       (!canApprove && !canChangeRole ? '<span style="color:var(--muted);font-size:.76rem">\u2014</span>' : '') +
       '</div></td></tr>';
   }).join('') : '<tr><td colspan="5"><div class="empty">No staff accounts yet.</div></td></tr>';
 
-  const waiting = db.staff.filter(u => !u.approved && !db.admins.find(a => a.id === u.id)).length;
+  // An unapproved admin is waiting like anybody else now, so it no longer
+  // makes sense to exclude them from the count.
+  const waiting = db.staff.filter(u => !u.approved).length;
   const note = $('#staffNote');
   if (note) {
     note.className = waiting ? 'warn-box' : '';
@@ -1611,14 +1816,26 @@ function renderStaff() {
 
   $$('#staffBody [data-role]').forEach(b => b.addEventListener('click', async () => {
     const id = b.dataset.role, to = b.dataset.to;
+    const who = db.staff.find(u => u.id === id) || {};
+    // What to send depends on where the row is now, not only on where it is
+    // going: 'admin' means insert for a cashier and update for a main admin
+    // stepping down, and an insert on an existing row collides on the key.
+    const now = (db.admins.find(a => a.id === id) || {}).role || 'user';
+
+    if (now === 'super_admin' && !window.confirm(
+      'Step ' + (who.name || 'this account') + ' down to admin?' +
+      '\n\nThey keep admin access but can no longer change anybody\'s role.')) return;
+
     busy(b, true, '\u2026');
-    const { error } = to === 'admin'
-      ? await sb.from('admins').insert({ id, role: 'admin' })
-      : await sb.from('admins').delete().eq('id', id);
+    const { error } =
+      now === 'super_admin' ? await sb.from('admins').update({ role: 'admin' }).eq('id', id)
+      : to === 'admin'      ? await sb.from('admins').insert({ id, role: 'admin' })
+                            : await sb.from('admins').delete().eq('id', id);
     busy(b, false);
     if (error) return fail(error, 'Only the main admin can change roles.');
     await loadStaff(); renderStaff();
-    toast(to === 'admin' ? 'Admin access granted.' : 'Admin access removed.', 'ok');
+    toast(now === 'super_admin' ? (who.name || 'That account') + ' is now an admin.'
+      : to === 'admin' ? 'Admin access granted.' : 'Admin access removed.', 'ok');
   }));
 }
 
@@ -1635,6 +1852,13 @@ function fillSettings() {
     $('#stConfirm').value = s.confirm_charge || 'always';
     $('#stConfirmOver').value = num(s.confirm_charge_over || 0);
     toggleConfirmOver();
+  }
+  // Absent on an older cached settings row, and 100 is the no-limit default,
+  // so a missing value must read as 100 rather than as 0 — which would be a
+  // till that silently refuses every custom discount.
+  if ($('#stDiscMax')) {
+    $('#stDiscMax').value = s.discount_max_pct === undefined || s.discount_max_pct === null
+      ? 100 : num(s.discount_max_pct);
   }
 }
 
@@ -1666,6 +1890,14 @@ async function saveSettings(e) {
     payload.confirm_charge = $('#stConfirm').value;
     payload.confirm_charge_over = Math.max(0, Number($('#stConfirmOver').value) || 0);
   }
+  if ($('#stDiscMax')) {
+    // Same reasoning as vat above: the database checks 0..100 and there is no
+    // form to enforce the input's max, so clamp here rather than hand back a
+    // constraint violation. A blank field means no limit, not zero.
+    const raw = $('#stDiscMax').value.trim();
+    payload.discount_max_pct = raw === '' ? 100
+      : Math.min(100, Math.max(0, Number(raw) || 0));
+  }
   busy(e.target, true, 'Saving…');
   const { error } = await sb.from('settings').update(payload).eq('id', 1);
   busy(e.target, false);
@@ -1679,8 +1911,16 @@ async function saveSettings(e) {
 }
 
 function stamp() {
-  const d = new Date(), p = n => String(n).padStart(2, '0');
-  return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes());
+  // Manila, so a file exported at one in the morning is not named for
+  // yesterday while the bills inside it are dated today.
+  // hourCycle 'h23' rather than hour12:false — the latter is allowed to
+  // resolve to the h24 cycle, which writes midnight as 24:00 and would put
+  // tomorrow's hour on today's filename. This codebase already works around
+  // old Android WebViews elsewhere; same caution.
+  const t = new Intl.DateTimeFormat('en-GB', {
+    timeZone: MANILA, hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+  }).formatToParts(new Date()).reduce((o, x) => (o[x.type] = x.value, o), {});
+  return manilaDay(new Date()).replace(/-/g, '') + '-' + t.hour + t.minute;
 }
 
 async function buildSheets(which) {
@@ -1722,7 +1962,7 @@ async function buildSheets(which) {
       return {
         'Name': u.name,
         'Role': a ? (a.role === 'super_admin' ? 'Main admin' : 'Admin') : 'Cashier',
-        'Added': new Date(u.created_at).toLocaleDateString('en-PH')
+        'Added': new Date(u.created_at).toLocaleDateString('en-PH', { timeZone: MANILA })
       };
     });
   }
@@ -1755,7 +1995,27 @@ async function exportExcel(which) {
         const rows = sheets[k];
         if (!rows.length) return '### ' + k + '\n(no records)\n';
         const heads = Object.keys(rows[0]);
-        const q = v => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
+        /* Quoting is how CSV marks a field boundary. It is not how Excel
+           decides whether something is a formula: Excel strips the quotes
+           first, so "=1+1" evaluates exactly as =1+1 does.
+
+           That matters because not every value here is ours. staff.name comes
+           from raw_user_meta_data at signup, login.html is public, and an
+           unapproved account still appears in the staff export — so anybody
+           who can reach the sign-in page chooses a string that ends up in this
+           file. A leading apostrophe is Excel's own "treat as text" marker and
+           is consumed on import, so the cell reads as written.
+
+           Only the CSV path needs this. The xlsx writer sets a string cell
+           type and Excel never reinterprets those. */
+        const q = v => {
+          let s = String(v == null ? '' : v);
+          // A plain negative number is data, not a formula. Prefixing -500.00
+          // would import it as text and quietly break every sum downstream,
+          // so the numeric case is excluded before the check.
+          if (/^[=+\-@\t\r]/.test(s) && !/^-?\d+(?:\.\d+)?$/.test(s)) s = "'" + s;
+          return '"' + s.replace(/"/g, '""') + '"';
+        };
         return '### ' + k + '\n' + heads.map(q).join(',') + '\n' +
           rows.map(r => heads.map(h => q(r[h])).join(',')).join('\n') + '\n';
       }).join('\n');
@@ -1872,7 +2132,11 @@ async function resetFlow() {
   doReset.addEventListener('click', async () => {
     const opts = { sales: checks[0].checked, bill: checks[1].checked };
     const parts = [];
-    if (opts.sales) parts.push(db.sales.length + ' bills');
+    // billCount, not db.sales.length. The table only holds the newest
+    // SALES_PAGE bills, so on a busy month this last-chance prompt would say
+    // "1000 bills" while five thousand were about to go. The number is the
+    // entire point of the sentence.
+    if (opts.sales) parts.push(billCount + ' bills');
     if (opts.bill) parts.push('the bill numbering');
     if (!window.confirm('Last check.\n\nAbout to permanently delete: ' + parts.join(', ') +
       '.\n\nYour Excel backup is the only copy. Continue?')) return;
@@ -1985,6 +2249,9 @@ function clearVoidPin() {
 async function saveAccountName(e) {
   const name = $('#acName').value.trim();
   if (!name) return toast('Your name cannot be blank.', 'err');
+  // staff_name_len enforces this server-side; checking here just saves the
+  // round trip and gives the length back in the message.
+  if (name.length > 80) return toast('That name is ' + name.length + ' characters. The limit is 80.', 'err');
   busy(e.target, true, 'Saving…');
   // staff_self_update lets you rename yourself and nobody else.
   const { error } = await sb.from('staff').update({ name }).eq('id', session.id);
@@ -2038,6 +2305,22 @@ function wirePOS() {
   });
   on('#discCustom', 'input', renderTicket);
   on('#payCash', 'input', renderTicket);
+  /* Payment mode had no handler at all — it was only read at charge time. So
+     the cash box stayed on screen, and populated, after switching to GCash or
+     Card, where the server ignores it entirely. Clearing rather than just
+     hiding: a hidden field with ₱500 still in it is the same trap one click
+     later, when the customer changes their mind back. */
+  on('#payMode', 'change', syncPayMode);
+  // Browsers restore a <select>'s value across a soft reload, so the page can
+  // come up on GCash without the change event ever firing. Sync once.
+  syncPayMode();
+  /* Picked up when the terminal is woken rather than on a timer: a till sits
+     idle between covers, and polling a row that changes twice a year is
+     waste. `visibilitychange` fires on tab switch, app switch and screen
+     wake, which is every occasion the settings could have moved underneath. */
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) refreshSettings();
+  });
   on('#chargeBtn', 'click', charge);
   on('#clearBill', 'click', () => {
     if (!cart.length) return;
@@ -2075,6 +2358,16 @@ function wireSettings() {
   on('#dlExcel', 'click', () => exportExcel('all'));
   on('#dlJson', 'click', exportJSON);
   on('#resetBtn', 'click', resetFlow);
+  /* The reset is the one irreversible action here, and the server now demands
+     super_admin for it. Match that in the markup rather than letting a plain
+     admin walk the whole confirm flow — download a backup, type the phrase,
+     read the warning — only to be refused at the last step. */
+  const reset = $('#resetBtn');
+  if (reset && !isSuperAdmin()) {
+    reset.disabled = true;
+    reset.textContent = 'Reset — main admin only';
+    reset.title = 'Only the main admin can clear the sales log.';
+  }
   // JSON restore is deliberately absent on a shared database: the safe path
   // back is a Postgres restore, not one browser overwriting everyone.
   const rb = $('#restoreBtn');

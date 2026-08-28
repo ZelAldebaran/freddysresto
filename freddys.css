@@ -650,14 +650,18 @@ tbody tr.inactive td:first-child{text-decoration:line-through;text-decoration-co
   *,*::before,*::after{animation-duration:.01ms !important;transition-duration:.01ms !important}
 }
 
-/* ---- multi-page nav: links, styled like the old buttons ---- */
+/* ---- multi-page nav: links, styled like the old buttons ----
+   Layout only, and only the properties the CONSOLE LAYER above does not
+   already set. This block sits later in the file, so anything it re-declares
+   wins on equal specificity. It used to carry its own `:hover`, `.active` and
+   `.active .tag` rules — which silently replaced the gradient with a flat rose
+   fill and let a hover overwrite the active row — plus a `border-radius` and
+   `transition` that quietly beat the 9px and the eased timing the rail
+   geometry is built around. Add nothing here that appears above. */
 .nav a.nav-link{
-  display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:var(--radius-sm);
-  color:#CBD8CD;font-weight:600;font-size:.87rem;text-decoration:none;transition:background .15s,color .15s;
+  display:flex;align-items:center;gap:10px;padding:10px 12px;
+  color:#CBD8CD;font-weight:600;font-size:.87rem;text-decoration:none;
 }
-.nav a.nav-link:hover{background:rgba(255,255,255,.08);color:#fff}
-.nav a.nav-link.active{background:var(--rose);color:var(--plum-deep)}
-.nav a.nav-link.active .tag{background:rgba(64,35,44,.2)}
 
 /* The one nav entry that leads to a page with no sidebar of its own. The tag
    says who that page is really for. */
