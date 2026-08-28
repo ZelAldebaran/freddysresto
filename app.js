@@ -13,7 +13,7 @@
    <script> tag. If the console does not print this number after a reload,
    the browser or the host is handing back an older file — check WHERE the
    file landed before you debug anything else. */
-const BUILD = 45;
+const BUILD = 46;
 
 /* 'futuristic' — drawn stroke icons, console chrome, motion.
    'classic'    — the original emoji icons and flat plum/rose styling.
@@ -2358,16 +2358,6 @@ function wireSettings() {
   on('#dlExcel', 'click', () => exportExcel('all'));
   on('#dlJson', 'click', exportJSON);
   on('#resetBtn', 'click', resetFlow);
-  /* The reset is the one irreversible action here, and the server now demands
-     super_admin for it. Match that in the markup rather than letting a plain
-     admin walk the whole confirm flow — download a backup, type the phrase,
-     read the warning — only to be refused at the last step. */
-  const reset = $('#resetBtn');
-  if (reset && !isSuperAdmin()) {
-    reset.disabled = true;
-    reset.textContent = 'Reset — main admin only';
-    reset.title = 'Only the main admin can clear the sales log.';
-  }
   // JSON restore is deliberately absent on a shared database: the safe path
   // back is a Postgres restore, not one browser overwriting everyone.
   const rb = $('#restoreBtn');
