@@ -1,3 +1,26 @@
 # Netlify and Cloudflare config, kept for reference only.
 netlify.toml
 _headers
+
+# Everything below is the same protection netlify.toml gets from its 404
+# redirects, which vercel.json has no equivalent for — Vercel serves whatever
+# is in the repo, full stop.
+#
+# This matters because of how this repo is updated. Files are dragged into
+# GitHub through the browser, and the full project zip carries supabase/,
+# docs/ and tools/ alongside the site. Upload the wrong zip and, without
+# these lines, deploy-schema.sql is readable at
+# https://freddysresto.vercel.app/supabase/deploy-schema.sql — every table,
+# policy, grant and function body, plus seed-admin.sql. No credentials in it,
+# but a complete map of the security model is not something to hand out.
+#
+# Excluding at upload is stronger than a 404 rule: the file never reaches the
+# host at all.
+supabase/
+docs/
+tools/
+.github/
+*.sql
+*.md
+*.py
+package.json
