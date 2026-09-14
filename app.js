@@ -13,7 +13,7 @@
    <script> tag. If the console does not print this number after a reload,
    the browser or the host is handing back an older file — check WHERE the
    file landed before you debug anything else. */
-const BUILD = 46;
+const BUILD = 47;
 
 /* 'futuristic' — drawn stroke icons, console chrome, motion.
    'classic'    — the original emoji icons and flat plum/rose styling.
@@ -838,9 +838,42 @@ function addToCart(id) {
   if (!item || !item.active) return;
   const line = cart.find(l => l.id === id);
   if (line) line.qty++;
-  else cart.push({ id: item.id, name: item.name, size: item.size, price: item.price, qty: 1 });
+  else cart.push({
+    id: item.id, name: item.name, size: item.size, price: item.price, qty: 1,
+    // Per-item discount, independent of the whole-bill discount below.
+    // '0' means none — create_order() defaults to this when a line omits it.
+    discType: '0', discAmount: 0
+  });
   cartChanged();
   renderTicket();
+}
+
+/* Labels for a line's own discount, shown on the ticket and read back before
+   charging. Mirrors DISC_LABEL below but scoped to what create_order() writes
+   into sale_lines.discount_label for a per-line discount. */
+const LINE_DISC_LABEL = { '20': 'Senior / PWD 20%', '10': 'Staff 10%', 'custom': 'Custom' };
+
+/* A line's own discount, in pesos. Centavo integers throughout for the same
+   reason billPreview() is — see the note above it. */
+function lineDiscountPeso(l) {
+  const subC = c(l.price) * l.qty;
+  if (l.discType === '20') return Math.round(subC * 0.20) / 100;
+  if (l.discType === '10') return Math.round(subC * 0.10) / 100;
+  if (l.discType === 'custom') return Math.min(subC, Math.max(0, c(l.discAmount))) / 100;
+  return 0;
+}
+
+/* Whether this line's discount is over the till's custom-discount cap.
+   Named discounts (20%/10%) are exempt, same as the whole-bill discount and
+   same as create_order() itself — only a typed-in amount is capped. */
+function lineDiscountCapNote(l) {
+  if (l.discType !== 'custom') return null;
+  const subC = c(l.price) * l.qty;
+  const cap = db.settings && db.settings.discount_max_pct != null ? num(db.settings.discount_max_pct) : 100;
+  if (cap >= 100 || subC <= 0) return null;
+  const maxC = Math.round(subC * cap / 100);
+  const discC = Math.min(subC, Math.max(0, c(l.discAmount)));
+  return discC > maxC ? { cap, max: maxC / 100 } : null;
 }
 
 function changeQty(id, delta) {
@@ -867,7 +900,31 @@ function changeQty(id, delta) {
    charged. None are reachable while every item is priced in whole pesos, as
    all 80 currently are. Pricing one dish at ₱32.15 would arm it. Integer
    arithmetic removes the question rather than relying on the menu. */
+/* create_order() picks one of two discount modes for the whole bill, and the
+   choice is not made by the caller — it is made by looking at the lines
+   themselves. If ANY line carries its own discount, the bill-level
+   p_discount_type is ignored entirely and the sale is labelled 'Per item'
+   with the sum of the line discounts. Only when no line has one does the
+   whole-bill selector apply. This function has to make the identical choice,
+   or the preview and the confirmation would show one thing and the server
+   would charge another. */
 function billPreview() {
+  const anyLineDisc = cart.some(l => l.discType && l.discType !== '0');
+
+  if (anyLineDisc) {
+    let subC = 0, discC = 0, over = null;
+    cart.forEach(l => {
+      const lineSubC = c(l.price) * l.qty;
+      subC += lineSubC;
+      discC += Math.round(lineDiscountPeso(l) * 100);
+      if (!over) {
+        const note = lineDiscountCapNote(l);
+        if (note) over = { ...note, name: l.name };
+      }
+    });
+    return { sub: subC / 100, disc: discC / 100, total: Math.max(0, subC - discC) / 100, over, anyLineDisc };
+  }
+
   const subC = cart.reduce((s, l) => s + c(l.price) * l.qty, 0);
   const type = $('#discType').value;
 
@@ -896,7 +953,7 @@ function billPreview() {
       if (discC > maxC) over = { cap, max: maxC / 100 };
     }
   }
-  return { sub: subC / 100, disc: discC / 100, total: Math.max(0, subC - discC) / 100, over };
+  return { sub: subC / 100, disc: discC / 100, total: Math.max(0, subC - discC) / 100, over, anyLineDisc: false };
 }
 
 /* Editing the cart makes the in-flight reference meaningless: whatever the
@@ -957,22 +1014,32 @@ function renderTicket() {
   if (!cart.length) {
     box.innerHTML = '<div class="empty">No items yet.<br>Tap a dish on the left to start the bill.</div>';
   } else {
-    box.innerHTML = cart.map(l =>
-      '<div class="line"><div><div class="nm">' + esc(l.name) + '</div>' +
+    box.innerHTML = cart.map(l => {
+      const ld = lineDiscountPeso(l);
+      const lineTotal = l.price * l.qty - ld;
+      const hasDisc = l.discType && l.discType !== '0';
+      return '<div class="line"><div><div class="nm">' + esc(l.name) + '</div>' +
       (l.size ? '<div class="sz">' + esc(l.size) + '</div>' : '') +
       '<div class="qty"><button data-m="' + l.id + '" aria-label="Remove one">−</button>' +
       '<span class="n">' + l.qty + '</span>' +
       '<button data-p="' + l.id + '" aria-label="Add one">+</button>' +
       '<span class="unit">× ' + peso(l.price) + '</span>' +
       '<button class="rm" data-x="' + l.id + '" title="Remove" ' +
-      'aria-label="Remove ' + esc(l.name) + '">\u00D7</button></div></div>' +
-      '<div class="amt">' + peso(l.price * l.qty) + '</div></div>'
-    ).join('');
+      'aria-label="Remove ' + esc(l.name) + '">\u00D7</button></div>' +
+      '<button class="linkish" data-disc="' + l.id + '" style="margin-top:5px;' +
+      (hasDisc ? 'color:var(--ok)' : '') + '">' +
+      (hasDisc
+        ? esc(LINE_DISC_LABEL[l.discType] || '') + ' \u2212' + peso(ld) + ' · edit'
+        : '+ Discount this item') +
+      '</button></div>' +
+      '<div class="amt">' + peso(lineTotal) + '</div></div>';
+    }).join('');
     box.querySelectorAll('[data-m]').forEach(b => b.addEventListener('click', () => changeQty(b.dataset.m, -1)));
     box.querySelectorAll('[data-p]').forEach(b => b.addEventListener('click', () => changeQty(b.dataset.p, 1)));
     box.querySelectorAll('[data-x]').forEach(b => b.addEventListener('click', () => {
       cart = cart.filter(l => l.id !== b.dataset.x); cartChanged(); renderTicket();
     }));
+    box.querySelectorAll('[data-disc]').forEach(b => b.addEventListener('click', () => lineDiscountModal(b.dataset.disc)));
   }
 
   const t = billPreview();
@@ -1013,12 +1080,107 @@ function renderTicket() {
   const dn = $('#discNote');
   if (dn) {
     dn.textContent = t.over
-      ? 'Over the ' + t.over.cap + '% limit — the most you can take off is ' + peso(t.over.max) + '.'
-      : '';
+      ? 'Over the ' + t.over.cap + '% limit' + (t.over.name ? ' on ' + t.over.name : '') +
+        ' — the most you can take off ' + (t.over.name ? 'that item' : 'the bill') +
+        ' is ' + peso(t.over.max) + '.'
+      : t.anyLineDisc
+        ? 'Per-item discounts are applied below. The whole-bill discount is unavailable while any item has its own.'
+        : '';
     dn.className = t.over ? 'change-note short' : 'change-note';
   }
 
+  // create_order() ignores the whole-bill discount entirely once any line
+  // carries its own — matching that here rather than letting a cashier set
+  // both and watch the bill-level one silently do nothing at charge time.
+  const dt = $('#discType');
+  if (dt) {
+    dt.disabled = t.anyLineDisc;
+    dt.title = t.anyLineDisc ? 'Clear each item\u2019s own discount to use a whole-bill discount instead.' : '';
+  }
+
   $('#chargeBtn').disabled = !cart.length || !!t.over;
+}
+
+/* Set, change or clear one item's own discount. Kept separate from the
+   whole-bill discount modal below — this edits a single cart line and does
+   not touch #discType/#discCustom, though applying one here does clear
+   those (see the handler), matching create_order()'s all-or-nothing rule:
+   any line discount makes the server ignore the bill-level one outright. */
+function lineDiscountModal(id) {
+  const line = cart.find(l => l.id === id);
+  if (!line) return;
+  const cur = line.discType || '0';
+  const lineSub = line.price * line.qty;
+
+  const w = openModal(
+    '<div class="modal-head"><h3>Discount \u2014 ' + esc(line.name) + '</h3>' +
+    '<p>Applies to this item only (' + peso(lineSub) + ' before discount). Setting one clears the ' +
+    'whole-bill discount, since a bill can\u2019t carry both at once.</p></div>' +
+    '<div class="modal-body">' +
+    '<div class="field"><label for="ldType">Discount</label><select id="ldType">' +
+    '<option value="0"' + (cur === '0' ? ' selected' : '') + '>No discount</option>' +
+    '<option value="20"' + (cur === '20' ? ' selected' : '') + '>Senior / PWD \u2014 20%</option>' +
+    '<option value="10"' + (cur === '10' ? ' selected' : '') + '>Staff \u2014 10%</option>' +
+    '<option value="custom"' + (cur === 'custom' ? ' selected' : '') + '>Custom amount\u2026</option>' +
+    '</select></div>' +
+    '<div class="field' + (cur === 'custom' ? '' : ' hidden') + '" id="ldCustomField">' +
+    '<label for="ldCustom">Amount (\u20B1)</label>' +
+    '<input id="ldCustom" type="number" min="0" step="0.01" class="money" value="' +
+    (line.discAmount || '') + '"></div>' +
+    '<div class="change-note" id="ldNote" role="status" aria-live="polite"></div></div>' +
+    '<div class="modal-foot"><button class="btn btn-ghost" data-close>Cancel</button>' +
+    '<button class="btn btn-primary" data-ok>Apply</button></div>');
+
+  const typeSel = w.querySelector('#ldType');
+  const customField = w.querySelector('#ldCustomField');
+  const customInput = w.querySelector('#ldCustom');
+  const note = w.querySelector('#ldNote');
+  const cap = db.settings && db.settings.discount_max_pct != null ? num(db.settings.discount_max_pct) : 100;
+  const lineSubC = c(line.price) * line.qty;
+
+  function refresh() {
+    customField.classList.toggle('hidden', typeSel.value !== 'custom');
+    if (typeSel.value === 'custom' && cap < 100 && lineSubC > 0) {
+      const maxC = Math.round(lineSubC * cap / 100);
+      const discC = Math.min(lineSubC, Math.max(0, c(customInput.value)));
+      if (discC > maxC) {
+        note.textContent = 'Over the ' + cap + '% limit \u2014 the most you can take off this item is ' + peso(maxC / 100) + '.';
+        note.className = 'change-note short';
+        return;
+      }
+    }
+    note.textContent = ''; note.className = 'change-note';
+  }
+  typeSel.addEventListener('change', refresh);
+  customInput.addEventListener('input', refresh);
+  refresh();
+
+  w.querySelector('[data-close]').addEventListener('click', closeModal);
+  w.querySelector('[data-ok]').addEventListener('click', () => {
+    const type = typeSel.value;
+    const amt = Math.max(0, Number(customInput.value) || 0);
+    if (type === 'custom' && cap < 100 && lineSubC > 0) {
+      const maxC = Math.round(lineSubC * cap / 100);
+      const discC = Math.min(lineSubC, c(amt));
+      if (discC > maxC) return toast('That is over the ' + cap + '% limit for this item.', 'err');
+    }
+    line.discType = type;
+    line.discAmount = type === 'custom' ? amt : 0;
+
+    // The whole-bill discount and any item's own discount can't both apply
+    // at charge time — create_order() would simply ignore the bill-level
+    // one, which is worse than never letting the two coexist on screen.
+    if (type !== '0' && $('#discType') && $('#discType').value !== '0') {
+      $('#discType').value = '0';
+      $('#discCustom').classList.add('hidden');
+      $('#discCustom').value = '';
+      toast('Whole-bill discount cleared \u2014 this item keeps its own instead.', '');
+    }
+
+    cartChanged();
+    closeModal();
+    renderTicket();
+  });
 }
 
 const DISC_LABEL = { '20': 'Senior / PWD 20%', '10': 'Staff 10%', 'custom': 'Custom' };
@@ -1028,15 +1190,22 @@ const DISC_LABEL = { '20': 'Senior / PWD 20%', '10': 'Staff 10%', 'custom': 'Cus
    so a stray tap behind the modal cannot change what actually gets charged. */
 function chargeSnapshot() {
   const t = billPreview();
-  const type = $('#discType').value;
+  // create_order() ignores p_discount_type/p_discount_amount the moment any
+  // line carries its own — sending them anyway is harmless, but the snapshot
+  // reflects what will actually be charged, same as it does for everything
+  // else here.
+  const type = t.anyLineDisc ? '0' : $('#discType').value;
   return {
-    lines: cart.map(l => ({ id: l.id, name: l.name, size: l.size, price: l.price, qty: l.qty })),
+    lines: cart.map(l => ({
+      id: l.id, name: l.name, size: l.size, price: l.price, qty: l.qty,
+      discType: l.discType || '0', discAmount: Number(l.discAmount) || 0
+    })),
     discType: type,
-    discLabel: DISC_LABEL[type] || '',
+    discLabel: t.anyLineDisc ? 'Per item' : (DISC_LABEL[type] || ''),
     discAmount: Number($('#discCustom').value) || 0,
     mode: $('#payMode').value,
     cash: Number($('#payCash').value) || 0,
-    sub: t.sub, disc: t.disc, total: t.total
+    sub: t.sub, disc: t.disc, total: t.total, anyLineDisc: t.anyLineDisc
   };
 }
 
@@ -1074,11 +1243,14 @@ function charge() {
     '<p>' + count + ' item' + (count === 1 ? '' : 's') + ', rung up by ' + esc(session.name) + '. ' +
     'The bill number is taken the moment you confirm, and only an admin can void it afterwards.</p></div>' +
     '<div class="modal-body">' +
-    '<div class="cf-lines">' + s.lines.map(l =>
-      '<div class="cf-line"><span class="q">' + l.qty + '\u00d7</span>' +
+    '<div class="cf-lines">' + s.lines.map(l => {
+      const ld = l.discType !== '0' ? lineDiscountPeso(l) : 0;
+      return '<div class="cf-line"><span class="q">' + l.qty + '\u00d7</span>' +
       '<span class="n">' + esc(l.name) +
-      (l.size ? ' <em>' + esc(l.size) + '</em>' : '') + '</span>' +
-      '<span class="a">' + peso(l.price * l.qty) + '</span></div>').join('') +
+      (l.size ? ' <em>' + esc(l.size) + '</em>' : '') +
+      (ld ? ' <em>' + esc(LINE_DISC_LABEL[l.discType] || '') + ' \u2212' + peso(ld) + '</em>' : '') + '</span>' +
+      '<span class="a">' + peso(l.price * l.qty - ld) + '</span></div>';
+    }).join('') +
     '</div>' +
     '<div class="cf-tot">' +
     row('Subtotal', peso(s.sub)) +
@@ -1131,7 +1303,10 @@ async function doCharge(s) {
   busy(btn, true, 'Charging…');
   try {
     const { data, error } = await sb.rpc('create_order', {
-      p_lines: s.lines.map(l => ({ item_id: l.id, qty: l.qty })),
+      p_lines: s.lines.map(l => ({
+        item_id: l.id, qty: l.qty,
+        discount_type: l.discType, discount_amount: l.discAmount
+      })),
       p_discount_type: s.discType,
       p_discount_amount: s.discAmount,
       p_mode: s.mode,
@@ -1173,8 +1348,14 @@ async function doCharge(s) {
       ...(full || sale),
       lines: storedLines.length
         ? storedLines.map(l => ({ ...l, price: num(l.price), line_total: num(l.line_total) }))
-        : s.lines.map(l => ({ name: l.name, size: l.size, price: num(l.price),
-                             qty: l.qty, line_total: num(l.price) * l.qty }))
+        : s.lines.map(l => {
+            const ld = l.discType !== '0' ? lineDiscountPeso(l) : 0;
+            return {
+              name: l.name, size: l.size, price: num(l.price), qty: l.qty,
+              line_total: num(l.price) * l.qty - ld,
+              discount_label: ld ? (LINE_DISC_LABEL[l.discType] || '') : ''
+            };
+          })
     };
 
     printBill(printable);
@@ -1197,7 +1378,8 @@ async function doCharge(s) {
 function billHTML(s) {
   const st = db.settings || {};
   const rows = (s.lines || []).map(l =>
-    '<tr><td>' + esc(l.qty + '× ' + l.name + (l.size ? ' (' + l.size + ')' : '')) + '</td>' +
+    '<tr><td>' + esc(l.qty + '× ' + l.name + (l.size ? ' (' + l.size + ')' : '') +
+      (l.discount_label ? ' \u2014 ' + l.discount_label : '')) + '</td>' +
     '<td class="r">' + peso(l.line_total) + '</td></tr>').join('');
   const rate = num(s.vat_rate);
   /* The business name comes from Settings. It used to be two hardcoded lines
@@ -2301,6 +2483,14 @@ function wirePOS() {
   on('#posSearch', 'input', renderMenuGrid);
   on('#discType', 'change', () => {
     $('#discCustom').classList.toggle('hidden', $('#discType').value !== 'custom');
+    // Same all-or-nothing rule as create_order(), enforced from this side
+    // too: picking a whole-bill discount while an item still has its own
+    // would otherwise leave a stale per-item discount sitting unseen.
+    if ($('#discType').value !== '0' && cart.some(l => l.discType && l.discType !== '0')) {
+      cart.forEach(l => { l.discType = '0'; l.discAmount = 0; });
+      cartChanged();
+      toast('Per-item discounts cleared \u2014 using the whole-bill discount instead.', '');
+    }
     renderTicket();
   });
   on('#discCustom', 'input', renderTicket);

@@ -1,0 +1,26 @@
+# Nothing here is built, so there is very little to ignore. What follows is
+# the set of things that have actually turned up in this repo by accident.
+
+# Supabase CLI local state. .temp holds the linked project ref and any
+# credentials the CLI cached; it must never be committed.
+supabase/.temp/
+supabase/.branches/
+.env
+.env.*
+!.env.example
+
+# Editor and OS litter
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Local server and tooling
+node_modules/
+.vercel/
+.netlify/
+
+# Backup archives produced by the Settings page or by hand
+*.zip
+!freddys-*.zip

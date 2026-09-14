@@ -1,0 +1,20 @@
+# The public menu board is the only page worth finding. Everything else is the
+# till: it renders nothing without a session, but an indexed sales log or staff
+# list advertises the admin surface for no benefit, and searching the
+# restaurant should land a diner on the menu rather than a sign-in screen.
+#
+# Each of those pages also carries <meta name="robots" content="noindex">,
+# because this file is a request and that tag is the one crawlers honour once
+# they have already fetched the page.
+
+User-agent: *
+Allow: /board.html
+Allow: /$
+Disallow: /index.html
+Disallow: /login.html
+Disallow: /menu.html
+Disallow: /sales.html
+Disallow: /inventory.html
+Disallow: /staff.html
+Disallow: /settings.html
+Disallow: /account.html
