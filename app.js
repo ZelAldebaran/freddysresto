@@ -833,13 +833,27 @@ function renderMenuGrid() {
     el.addEventListener('click', () => addToCart(el.dataset.id)));
 }
 
+/* Cart lines are looked up by this, not by item id — once the same dish can
+   sit on the ticket as two lines (one discounted, one not; see addToCart()
+   below), item id alone no longer tells "+"/"−"/remove/discount which line
+   was pressed. A monotonic counter is enough; this key never leaves the
+   browser, so it doesn't need to be globally unique like a bill number does. */
+let lineKeySeq = 0;
+const newLineKey = () => 'ln' + (++lineKeySeq);
+
 function addToCart(id) {
   const item = db.items.find(i => i.id === id);
   if (!item || !item.active) return;
-  const line = cart.find(l => l.id === id);
+  // Merges into an existing line for this item ONLY if that line carries no
+  // discount of its own. A line's discount applies to its whole qty, so
+  // silently bumping a discounted line's qty would discount a unit nobody
+  // asked to discount. "2 of the same dish, 1 discounted" has to be two
+  // separate lines — which also happens to be how it would print on a
+  // receipt anyway.
+  const line = cart.find(l => l.id === id && (!l.discType || l.discType === '0'));
   if (line) line.qty++;
   else cart.push({
-    id: item.id, name: item.name, size: item.size, price: item.price, qty: 1,
+    key: newLineKey(), id: item.id, name: item.name, size: item.size, price: item.price, qty: 1,
     // Per-item discount, independent of the whole-bill discount below.
     // '0' means none — create_order() defaults to this when a line omits it.
     discType: '0', discAmount: 0
@@ -876,11 +890,11 @@ function lineDiscountCapNote(l) {
   return discC > maxC ? { cap, max: maxC / 100 } : null;
 }
 
-function changeQty(id, delta) {
-  const line = cart.find(l => l.id === id);
+function changeQty(key, delta) {
+  const line = cart.find(l => l.key === key);
   if (!line) return;
   const next = line.qty + delta;
-  if (next <= 0) cart = cart.filter(l => l.id !== id);
+  if (next <= 0) cart = cart.filter(l => l.key !== key);
   else line.qty = next;
   cartChanged();
   renderTicket();
@@ -974,22 +988,26 @@ function cartChanged() {
    So the ticket follows the menu, and says so. Silently repricing a bill
    somebody is reading aloud would be its own kind of wrong. */
 function reconcileCart(row) {
-  const line = cart.find(l => l.id === row.id);
-  if (!line) return;
+  const lines = cart.filter(l => l.id === row.id);
+  if (!lines.length) return;
 
   if (row.gone || row.active === false) {
     cart = cart.filter(l => l.id !== row.id);
     cartChanged(); renderTicket();
-    toast(line.name + ' came off the menu and has been removed from this bill.', 'err');
+    toast(lines[0].name + ' came off the menu and has been removed from this bill.', 'err');
     return;
   }
 
   const newPrice = num(row.price);
-  const renamed = row.name !== line.name || (row.size || '') !== (line.size || '');
-  if (newPrice === line.price && !renamed) return;
+  const renamed = row.name !== lines[0].name || (row.size || '') !== (lines[0].size || '');
+  if (newPrice === lines[0].price && !renamed) return;
 
-  const was = line.price;
-  line.price = newPrice; line.name = row.name; line.size = row.size;
+  const was = lines[0].price;
+  // Every line for this item moves together — a discounted line and a plain
+  // one for the same dish are still the same dish, and a stale price on
+  // just one of them would make the two disagree with each other as well
+  // as with the menu.
+  lines.forEach(l => { l.price = newPrice; l.name = row.name; l.size = row.size; });
   cartChanged(); renderTicket();
   if (newPrice !== was) {
     toast(row.name + ' is now ' + peso(newPrice) + ' (was ' + peso(was) + '). The bill has been updated.', 'err');
@@ -1020,13 +1038,13 @@ function renderTicket() {
       const hasDisc = l.discType && l.discType !== '0';
       return '<div class="line"><div><div class="nm">' + esc(l.name) + '</div>' +
       (l.size ? '<div class="sz">' + esc(l.size) + '</div>' : '') +
-      '<div class="qty"><button data-m="' + l.id + '" aria-label="Remove one">−</button>' +
+      '<div class="qty"><button data-m="' + l.key + '" aria-label="Remove one">−</button>' +
       '<span class="n">' + l.qty + '</span>' +
-      '<button data-p="' + l.id + '" aria-label="Add one">+</button>' +
+      '<button data-p="' + l.key + '" aria-label="Add one">+</button>' +
       '<span class="unit">× ' + peso(l.price) + '</span>' +
-      '<button class="rm" data-x="' + l.id + '" title="Remove" ' +
+      '<button class="rm" data-x="' + l.key + '" title="Remove" ' +
       'aria-label="Remove ' + esc(l.name) + '">\u00D7</button></div>' +
-      '<button class="linkish" data-disc="' + l.id + '" style="margin-top:5px;' +
+      '<button class="linkish" data-disc="' + l.key + '" style="margin-top:5px;' +
       (hasDisc ? 'color:var(--ok)' : '') + '">' +
       (hasDisc
         ? esc(LINE_DISC_LABEL[l.discType] || '') + ' \u2212' + peso(ld) + ' · edit'
@@ -1037,7 +1055,7 @@ function renderTicket() {
     box.querySelectorAll('[data-m]').forEach(b => b.addEventListener('click', () => changeQty(b.dataset.m, -1)));
     box.querySelectorAll('[data-p]').forEach(b => b.addEventListener('click', () => changeQty(b.dataset.p, 1)));
     box.querySelectorAll('[data-x]').forEach(b => b.addEventListener('click', () => {
-      cart = cart.filter(l => l.id !== b.dataset.x); cartChanged(); renderTicket();
+      cart = cart.filter(l => l.key !== b.dataset.x); cartChanged(); renderTicket();
     }));
     box.querySelectorAll('[data-disc]').forEach(b => b.addEventListener('click', () => lineDiscountModal(b.dataset.disc)));
   }
@@ -1106,8 +1124,8 @@ function renderTicket() {
    not touch #discType/#discCustom, though applying one here does clear
    those (see the handler), matching create_order()'s all-or-nothing rule:
    any line discount makes the server ignore the bill-level one outright. */
-function lineDiscountModal(id) {
-  const line = cart.find(l => l.id === id);
+function lineDiscountModal(key) {
+  const line = cart.find(l => l.key === key);
   if (!line) return;
   const cur = line.discType || '0';
   const lineSub = line.price * line.qty;

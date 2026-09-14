@@ -30,14 +30,36 @@ working copy) into the matching paths before you push. Without them:
 Everything else in this zip — app.js, index.html, settings.html, and every
 other page — is the complete, current, correct text content.
 
-One more thing specific to this deploy: app.js is now build 47 (adds
-per-item discounts on top of the existing whole-bill discount + cap). Only
-index.html and settings.html have their <script src="app.js?v=47"> bumped
-to match. The other pages (menu.html, sales.html, staff.html, inventory.html,
-login.html, account.html) still say app.js?v=46 in their <script> tag — this
-is harmless since there is only one app.js file on the server and every page
-loads the same one regardless of the query string, but bump those too if you
-want it tidy. After deploying, the browser console should print:
+WHAT'S IN THIS BUILD (still labeled build 47 — not yet deployed):
+
+  1. Whole-bill discount cap. Settings gained a "Largest custom discount"
+     field (discount_max_pct in the database, already live there). Only
+     affects a custom typed-in discount; Senior/PWD 20% and Staff 10% are
+     always exempt, same rule enforced again server-side in create_order().
+
+  2. Per-item discounts. Each cart line can now carry its own discount,
+     independent of the whole-bill one — tap "+ Discount this item" on any
+     line. create_order() already supported this (discount_type/amount per
+     line); the frontend just never used it before. The two discount modes
+     are mutually exclusive by design: setting one clears the other, because
+     the server silently ignores the whole-bill discount the moment any line
+     has its own.
+
+  3. Same item, mixed discount. "2 of the same dish, only 1 discounted" is
+     now expressible: adding a dish only merges into an existing UNDISCOUNTED
+     line for it, so a discounted line and a plain line for the same item can
+     coexist. Cart lines are now tracked by an internal key rather than item
+     id alone, so "+"/"−"/remove/discount always hit the exact line that was
+     tapped. Realtime menu-price updates still correctly update every line
+     for an item, discounted or not.
+
+Only index.html and settings.html have their <script src="app.js?v=47">
+bumped to match. The other pages (menu.html, sales.html, staff.html,
+inventory.html, login.html, account.html) still say app.js?v=46 in their
+<script> tag — harmless, since there is only one app.js file on the server
+and every page loads the same one regardless of the query string — but bump
+those too if you want it tidy. After deploying, the browser console should
+print:
 
   Freddy's POS — build 47 (futuristic theme)
 
