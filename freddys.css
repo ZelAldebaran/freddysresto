@@ -666,3 +666,76 @@ tbody tr.inactive td:first-child{text-decoration:line-through;text-decoration-co
 /* The one nav entry that leads to a page with no sidebar of its own. The tag
    says who that page is really for. */
 .nav a.nav-standalone .tag{background:rgba(201,149,158,.26);color:#F3E3E6}
+
+/* =================== CURRENT BILL — COMPACT OVERRIDE ===================
+   The bill panel is capped at the window height, and the old header plus the
+   tall footer (discount, note, totals, payment, buttons) left the item list
+   squeezed to about one line with its own scrollbar. This block, kept last so
+   it wins, slims the header to one row and tightens the footer so the lines
+   get the room. Delete it to go back to the original look. */
+.ticket-head{
+  display:flex;align-items:baseline;justify-content:space-between;gap:10px;
+  padding:9px 14px 8px;text-align:left;border-bottom-width:1.5px;
+}
+.ticket-head .t{font-size:.95rem}
+.ticket-head .m{margin-top:0;font-size:.66rem;text-align:right;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+
+.lines{flex:1 1 auto;min-height:170px;padding:6px 14px}
+.line{padding:6px 0}
+
+.ticket-foot{padding:8px 14px 10px;border-top-width:1.5px}
+.tot-row{padding:1px 0;font-size:.8rem}
+.tot-row.grand{margin-top:4px;padding-top:6px;font-size:1.1rem}
+.tot-row.grand .v{font-size:1.1rem}
+.disc-row{margin:6px 0}
+.disc-row select,.disc-row input{padding:6px 9px}
+.pay-row{margin:6px 0}
+.pay-row input,.pay-row select{padding:7px 10px}
+.change-note{padding:2px 0;font-size:.78rem}
+#discNote{font-size:.7rem;line-height:1.35;font-weight:500;text-align:left;color:var(--muted)}
+#discNote:empty,#changeNote:empty{display:none}
+
+@media(max-height:760px){
+  .lines{min-height:110px}
+}
+@media(max-width:900px){
+  .lines{min-height:0}
+}
+
+/* =================== CURRENT BILL — FULL-HEIGHT SIDE PANEL ===================
+   On the New order screen (desktop and tablet) the bill is pinned to the right
+   edge of the window and runs from the very top to the very bottom, so its
+   header sits in the same band as the page header instead of below it. The
+   page header stops short of it. The dish grid keeps its own column, so
+   nothing shifts. Phones (900px and under) keep the stacked layout above.
+   Delete this block to go back to the floating card. */
+@media(min-width:901px){
+  body[data-page="pos"]{--bill-w:396px}            /* 372px column + 24px page padding */
+  .ticket{
+    position:fixed;top:0;right:0;bottom:0;
+    width:var(--bill-w);height:100dvh;max-height:none;
+    border-radius:0;border-width:0 0 0 1px;z-index:25;
+  }
+  .ticket::after{display:none}
+
+  /* header: same height as the page header so the two rules line up */
+  .ticket-head{
+    flex:0 0 auto;height:76px;box-sizing:border-box;padding:0 16px;
+    display:flex;flex-direction:column;align-items:center;justify-content:center;
+    text-align:center;border-bottom:1px solid var(--line);
+  }
+  .ticket-head .t{font-size:1.02rem}
+  .ticket-head .m{margin-top:3px;font-size:.68rem;text-align:center}
+
+  body[data-page="pos"] .topbar{margin-right:var(--bill-w);min-height:76px}
+
+  /* the list takes every spare pixel; the footer stays pinned to the bottom */
+  .lines{flex:1 1 auto;min-height:0;padding:8px 16px}
+  .ticket-foot{
+    flex:0 0 auto;padding:10px 16px calc(12px + env(safe-area-inset-bottom,0px));
+  }
+}
+@media(min-width:901px) and (max-width:1080px){
+  body[data-page="pos"]{--bill-w:354px}            /* 330px column + 24px */
+}
